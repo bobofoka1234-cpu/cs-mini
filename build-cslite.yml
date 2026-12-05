@@ -1,0 +1,1494 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create project files
+        run: |
+          mkdir -p "$(dirname "app/build.gradle.kts")"
+          cat > "app/build.gradle.kts" <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.cslite"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.cslite"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+          }
+          EOF_FILE
+          mkdir -p "$(dirname "app/src/main/AndroidManifest.xml")"
+          cat > "app/src/main/AndroidManifest.xml" <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="sensorLandscape">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p "$(dirname "app/src/main/java/com/example/cslite/GameView.kt")"
+          cat > "app/src/main/java/com/example/cslite/GameView.kt" <<'EOF_FILE'
+          package com.example.cslite
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RectF
+          import android.view.MotionEvent
+          import android.view.View
+          import kotlin.math.PI
+          import kotlin.math.abs
+          import kotlin.math.atan2
+          import kotlin.math.cos
+          import kotlin.math.floor
+          import kotlin.math.hypot
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.sin
+          import kotlin.random.Random
+
+          class Weapon(
+              val name: String,
+              val dmg: Int,
+              val delay: Float,
+              val mag: Int,
+              val reload: Float,
+              val auto: Boolean,
+              val spread: Float,
+              val desc: String
+          )
+
+          class Bot(val name: String, var team: Int) {
+              var x = 0f
+              var y = 0f
+              var angle = 0f
+              var hp = 100
+              var alive = false
+              var respawn = 2f
+              var weapon = 0
+              var ammo = 30
+              var reload = 0f
+              var fireCd = 0f
+              var target = -2
+              var react = 0f
+              var scan = 0f
+              var strafeT = 0f
+              var strafeDir = 1f
+              var advance = false
+              var path = IntArray(0)
+              var pathIdx = 0
+              var lx = 0f
+              var ly = 0f
+              var lsx = 0f
+              var lsy = 0f
+              var stuckT = 0f
+              var kills = 0
+              var deaths = 0
+          }
+
+          class GameView(ctx: Context) : View(ctx) {
+
+              companion object {
+                  const val S_MENU = 0
+                  const val S_PLAY = 1
+                  const val S_WEAPON = 2
+                  const val S_END = 3
+                  const val WIN_SCORE = 25
+                  const val NUM_COLS = 200
+                  const val SKIN = 0xE6BE96
+                  const val PANTS = 0x2A2A34
+                  val WEAPONS = arrayOf(
+                      Weapon("AK-47", 36, 0.10f, 30, 2.2f, true, 0.040f, "Мощный, сильная отдача"),
+                      Weapon("M4A1", 29, 0.085f, 30, 2.0f, true, 0.026f, "Точный и стабильный"),
+                      Weapon("AWP", 115, 1.4f, 5, 2.6f, false, 0.0f, "Один выстрел, кнопка Прицел")
+                  )
+                  val NAMES = arrayOf("Алекс", "Макс", "Ден", "Витя", "Кир", "Тёма", "Жека", "Рома", "Глеб")
+              }
+
+              private val PIF = PI.toFloat()
+              private val TWO_PI = PI.toFloat() * 2f
+
+              private val rnd = Random(System.nanoTime())
+              private val wp = Paint()
+              private val tp = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val path = Path()
+
+              private var W = 0f
+              private var H = 0f
+              private var state = S_MENU
+              private var mapIdx = 0
+              private var teamIdx = 0
+              private var diffIdx = 1
+
+              // карта
+              private var mw = 0
+              private var mh = 0
+              private var grid = IntArray(0)
+              private val spawnC = ArrayList<FloatArray>()
+              private val spawnT = ArrayList<FloatArray>()
+              private val openCells = ArrayList<Int>()
+              private val DX = intArrayOf(1, -1, 0, 0)
+              private val DY = intArrayOf(0, 0, 1, -1)
+
+              // луч
+              private var hCell = 0
+              private var hSide = 0
+              private var hFrac = 0f
+              private val zbuf = FloatArray(NUM_COLS)
+
+              // игрок
+              private var px = 0f
+              private var py = 0f
+              private var pa = 0f
+              private var pHp = 100
+              private var pAlive = true
+              private var pRespawn = 0f
+              private var jumpZ = 0f
+              private var jumpV = 0f
+              private var bobT = 0f
+              private var bob = 0f
+              private var wIdx = 0
+              private var ammo = 30
+              private var reloadT = 0f
+              private var fireCd = 0f
+              private var scoped = false
+              private var heat = 0f
+              private var flash = 0f
+              private var hurt = 0f
+              private var hitMark = 0f
+              private var hitHead = false
+              private var kick = 0f
+              private var pKills = 0
+              private var pDeaths = 0
+              private var planeCur = 0.66f
+              private var playerTeam = 0
+              private var skill = 0.85f
+              private val teamScore = IntArray(2)
+              private val bots = ArrayList<Bot>()
+              private val feed = ArrayList<String>()
+              private val feedT = ArrayList<Float>()
+              private var sx = 0f
+              private var sy = 0f
+              private var mvx = 0f
+              private var mvy = 0f
+              private var last = 0L
+
+              // управление
+              private val roles = IntArray(12)
+              private val lastX = FloatArray(12)
+              private var joyX = 0f
+              private var joyY = 0f
+              private var jbx = 0f
+              private var jby = 0f
+              private var jdx = 0f
+              private var jdy = 0f
+              private var jr = 0f
+              private var jActive = false
+              private var jumpReq = false
+              private var fireEdge = false
+              private var fireHeld = false
+
+              // раскладка интерфейса
+              private val mapBtns = Array(3) { RectF() }
+              private val teamBtns = Array(2) { RectF() }
+              private val diffBtns = Array(3) { RectF() }
+              private val startBtn = RectF()
+              private val wCards = Array(3) { RectF() }
+              private val wClose = RectF()
+              private val weaponBtn = RectF()
+              private val fireC = FloatArray(3)
+              private val jumpC = FloatArray(3)
+              private val reloadC = FloatArray(3)
+              private val scopeC = FloatArray(3)
+
+              override fun onSizeChanged(nw: Int, nh: Int, ow: Int, oh: Int) {
+                  super.onSizeChanged(nw, nh, ow, oh)
+                  W = nw.toFloat()
+                  H = nh.toFloat()
+                  val s = H
+                  jr = 0.17f * s
+                  jdx = 0.16f * W
+                  jdy = 0.74f * H
+                  fireC[0] = W - 0.36f * s; fireC[1] = 0.70f * s; fireC[2] = 0.19f * s
+                  jumpC[0] = W - 0.74f * s; jumpC[1] = 0.86f * s; jumpC[2] = 0.11f * s
+                  reloadC[0] = W - 0.09f * s; reloadC[1] = 0.50f * s; reloadC[2] = 0.075f * s
+                  scopeC[0] = W - 0.09f * s; scopeC[1] = 0.30f * s; scopeC[2] = 0.075f * s
+                  weaponBtn.set(W - 0.40f * s, 0.03f * s, W - 0.04f * s, 0.15f * s)
+
+                  val bw = 0.2f * W
+                  val bh = 0.12f * H
+                  val gap = 0.02f * W
+                  val x0 = 0.30f * W
+                  for (i in 0 until 3) {
+                      mapBtns[i].set(x0 + i * (bw + gap), 0.27f * H, x0 + i * (bw + gap) + bw, 0.27f * H + bh)
+                      diffBtns[i].set(x0 + i * (bw + gap), 0.63f * H, x0 + i * (bw + gap) + bw, 0.63f * H + bh)
+                  }
+                  for (i in 0 until 2) {
+                      teamBtns[i].set(x0 + i * (bw + gap), 0.45f * H, x0 + i * (bw + gap) + bw, 0.45f * H + bh)
+                  }
+                  startBtn.set(0.35f * W, 0.80f * H, 0.65f * W, 0.93f * H)
+                  val cw = 0.26f * W
+                  val cg = 0.03f * W
+                  val cx0 = (W - (3 * cw + 2 * cg)) / 2f
+                  for (i in 0 until 3) {
+                      wCards[i].set(cx0 + i * (cw + cg), 0.20f * H, cx0 + i * (cw + cg) + cw, 0.74f * H)
+                  }
+                  wClose.set(0.38f * W, 0.80f * H, 0.62f * W, 0.92f * H)
+              }
+
+              // ---------------- карта и матч ----------------
+
+              private fun loadMap(idx: Int) {
+                  val rows = Maps.rows[idx]
+                  mh = rows.size
+                  mw = rows[0].length
+                  grid = IntArray(mw * mh)
+                  spawnC.clear()
+                  spawnT.clear()
+                  openCells.clear()
+                  for (y in 0 until mh) {
+                      for (x in 0 until mw) {
+                          val ch = rows[y][x]
+                          if (ch == '#') grid[y * mw + x] = 1
+                          else if (ch == '=') grid[y * mw + x] = 2
+                          else if (ch == '|') grid[y * mw + x] = 3
+                          else if (ch == 'C') spawnC.add(floatArrayOf(x + 0.5f, y + 0.5f))
+                          else if (ch == 'T') spawnT.add(floatArrayOf(x + 0.5f, y + 0.5f))
+                          if (grid[y * mw + x] == 0) openCells.add(y * mw + x)
+                      }
+                  }
+              }
+
+              private fun startMatch() {
+                  loadMap(mapIdx)
+                  playerTeam = teamIdx
+                  skill = when (diffIdx) {
+                      0 -> 0.6f
+                      1 -> 0.85f
+                      else -> 1.1f
+                  }
+                  teamScore[0] = 0
+                  teamScore[1] = 0
+                  pKills = 0
+                  pDeaths = 0
+                  bots.clear()
+                  feed.clear()
+                  feedT.clear()
+                  val enemy = 1 - playerTeam
+                  for (i in 0 until 4) bots.add(Bot(NAMES[i], playerTeam))
+                  for (i in 4 until 9) bots.add(Bot(NAMES[i], enemy))
+                  pAlive = false
+                  for (b in bots) spawnBot(b)
+                  wIdx = 0
+                  spawnPlayer()
+                  clearInput()
+                  state = S_PLAY
+              }
+
+              private fun crowded(x: Float, y: Float): Boolean {
+                  if (pAlive && hypot(px - x, py - y) < 0.8f) return true
+                  for (b in bots) {
+                      if (b.alive && hypot(b.x - x, b.y - y) < 0.8f) return true
+                  }
+                  return false
+              }
+
+              private fun pickSpawn(team: Int) {
+                  val list = if (team == 0) spawnC else spawnT
+                  var tries = 0
+                  while (true) {
+                      val p = list[rnd.nextInt(list.size)]
+                      sx = p[0]
+                      sy = p[1]
+                      tries++
+                      if (tries > 12 || !crowded(sx, sy)) break
+                  }
+              }
+
+              private fun spawnBot(b: Bot) {
+                  pickSpawn(b.team)
+                  b.x = sx
+                  b.y = sy
+                  b.angle = atan2(mh / 2f - b.y, mw / 2f - b.x)
+                  b.hp = 100
+                  b.alive = true
+                  val r = rnd.nextFloat()
+                  b.weapon = if (r < 0.45f) 0 else if (r < 0.85f) 1 else 2
+                  b.ammo = WEAPONS[b.weapon].mag
+                  b.reload = 0f
+                  b.fireCd = 0.5f
+                  b.target = -2
+                  b.path = IntArray(0)
+                  b.pathIdx = 0
+                  b.react = 0f
+                  b.scan = rnd.nextFloat() * 0.3f
+                  b.stuckT = 0f
+                  b.lx = b.x
+                  b.ly = b.y
+              }
+
+              private fun spawnPlayer() {
+                  pAlive = false
+                  pickSpawn(playerTeam)
+                  px = sx
+                  py = sy
+                  pa = atan2(mh / 2f - py, mw / 2f - px)
+                  pHp = 100
+                  pAlive = true
+                  ammo = WEAPONS[wIdx].mag
+                  reloadT = 0f
+                  scoped = false
+                  jumpZ = 0f
+                  jumpV = 0f
+                  fireCd = 0.3f
+              }
+
+              // ---------------- ввод ----------------
+
+              private fun clearInput() {
+                  for (i in roles.indices) roles[i] = 0
+                  joyX = 0f
+                  joyY = 0f
+                  jActive = false
+                  fireHeld = false
+                  fireEdge = false
+                  jumpReq = false
+              }
+
+              private fun inCircle(cc: FloatArray, x: Float, y: Float): Boolean {
+                  return hypot(x - cc[0], y - cc[1]) <= cc[2] * 1.15f
+              }
+
+              private fun updateJoy(x: Float, y: Float) {
+                  var dx = x - jbx
+                  var dy = y - jby
+                  val l = hypot(dx, dy)
+                  if (l > jr) {
+                      dx = dx / l * jr
+                      dy = dy / l * jr
+                  }
+                  joyX = dx / jr
+                  joyY = dy / jr
+              }
+
+              private fun menuTap(x: Float, y: Float) {
+                  for (i in 0 until 3) {
+                      if (mapBtns[i].contains(x, y)) mapIdx = i
+                      if (diffBtns[i].contains(x, y)) diffIdx = i
+                  }
+                  for (i in 0 until 2) {
+                      if (teamBtns[i].contains(x, y)) teamIdx = i
+                  }
+                  if (startBtn.contains(x, y)) startMatch()
+              }
+
+              private fun weaponTap(x: Float, y: Float) {
+                  for (i in 0 until 3) {
+                      if (wCards[i].contains(x, y)) {
+                          wIdx = i
+                          ammo = WEAPONS[i].mag
+                          reloadT = 0f
+                          scoped = false
+                          state = S_PLAY
+                          clearInput()
+                          return
+                      }
+                  }
+                  if (wClose.contains(x, y)) {
+                      state = S_PLAY
+                      clearInput()
+                  }
+              }
+
+              private fun onDown(id: Int, x: Float, y: Float) {
+                  if (id >= roles.size) return
+                  if (state == S_MENU) { menuTap(x, y); return }
+                  if (state == S_WEAPON) { weaponTap(x, y); return }
+                  if (state == S_END) { state = S_MENU; clearInput(); return }
+                  if (inCircle(fireC, x, y)) { roles[id] = 3; fireHeld = true; fireEdge = true; return }
+                  if (inCircle(jumpC, x, y)) { roles[id] = 4; jumpReq = true; return }
+                  if (inCircle(reloadC, x, y)) { roles[id] = 5; startReload(); return }
+                  if (wIdx == 2 && inCircle(scopeC, x, y)) {
+                      roles[id] = 6
+                      if (reloadT <= 0f) scoped = !scoped
+                      return
+                  }
+                  if (weaponBtn.contains(x, y)) {
+                      state = S_WEAPON
+                      clearInput()
+                      return
+                  }
+                  if (x < W * 0.38f && y > H * 0.30f) {
+                      roles[id] = 1
+                      jActive = true
+                      jbx = x.coerceIn(jr, W * 0.40f)
+                      jby = y.coerceIn(H * 0.30f + jr * 0.3f, H - jr * 0.7f)
+                      joyX = 0f
+                      joyY = 0f
+                      return
+                  }
+                  roles[id] = 2
+                  lastX[id] = x
+              }
+
+              private fun onMove(id: Int, x: Float, y: Float) {
+                  if (id >= roles.size || state != S_PLAY) return
+                  if (roles[id] == 1) {
+                      updateJoy(x, y)
+                  } else if (roles[id] == 2) {
+                      val sens = 0.0030f * (planeCur / 0.66f)
+                      pa += (x - lastX[id]) * sens
+                      lastX[id] = x
+                  }
+              }
+
+              private fun onUp(id: Int) {
+                  if (id >= roles.size) return
+                  when (roles[id]) {
+                      1 -> { joyX = 0f; joyY = 0f; jActive = false }
+                      3 -> { fireHeld = false; fireEdge = false }
+                  }
+                  roles[id] = 0
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  val act = e.actionMasked
+                  if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN) {
+                      val i = e.actionIndex
+                      onDown(e.getPointerId(i), e.getX(i), e.getY(i))
+                  } else if (act == MotionEvent.ACTION_MOVE) {
+                      for (i in 0 until e.pointerCount) onMove(e.getPointerId(i), e.getX(i), e.getY(i))
+                  } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_POINTER_UP) {
+                      onUp(e.getPointerId(e.actionIndex))
+                  } else if (act == MotionEvent.ACTION_CANCEL) {
+                      clearInput()
+                  }
+                  return true
+              }
+
+              // ---------------- геометрия ----------------
+
+              private fun cellAt(x: Int, y: Int): Int {
+                  return if (x < 0 || y < 0 || x >= mw || y >= mh) 1 else grid[y * mw + x]
+              }
+
+              private fun free(x: Float, y: Float, r: Float): Boolean {
+                  return cellAt((x - r).toInt(), (y - r).toInt()) == 0 &&
+                      cellAt((x + r).toInt(), (y - r).toInt()) == 0 &&
+                      cellAt((x - r).toInt(), (y + r).toInt()) == 0 &&
+                      cellAt((x + r).toInt(), (y + r).toInt()) == 0
+              }
+
+              private fun slide(x: Float, y: Float, dx: Float, dy: Float, r: Float) {
+                  var nx = x + dx
+                  if (!free(nx, y, r)) nx = x
+                  var ny = y + dy
+                  if (!free(nx, ny, r)) ny = y
+                  mvx = nx
+                  mvy = ny
+              }
+
+              /** Луч по сетке. Возвращает расстояние до стены, пишет тип стены, сторону и долю по стене. */
+              private fun cast(ox: Float, oy: Float, rdx: Float, rdy: Float): Float {
+                  var mx = ox.toInt()
+                  var my = oy.toInt()
+                  val ddx = if (rdx == 0f) 1e30f else abs(1f / rdx)
+                  val ddy = if (rdy == 0f) 1e30f else abs(1f / rdy)
+                  val stepX = if (rdx < 0f) -1 else 1
+                  val stepY = if (rdy < 0f) -1 else 1
+                  var sdx = if (rdx < 0f) (ox - mx) * ddx else (mx + 1f - ox) * ddx
+                  var sdy = if (rdy < 0f) (oy - my) * ddy else (my + 1f - oy) * ddy
+                  var side = 0
+                  var n = 0
+                  while (n < 90) {
+                      if (sdx < sdy) {
+                          sdx += ddx
+                          mx += stepX
+                          side = 0
+                      } else {
+                          sdy += ddy
+                          my += stepY
+                          side = 1
+                      }
+                      val cell = cellAt(mx, my)
+                      if (cell != 0) {
+                          hCell = cell
+                          hSide = side
+                          val dist = if (side == 0) sdx - ddx else sdy - ddy
+                          val wx = if (side == 0) oy + dist * rdy else ox + dist * rdx
+                          hFrac = wx - floor(wx)
+                          return dist
+                      }
+                      n++
+                  }
+                  hCell = 1
+                  hSide = 0
+                  hFrac = 0f
+                  return 90f
+              }
+
+              private fun angDiff(a: Float, b: Float): Float {
+                  var d = b - a
+                  while (d > PIF) d -= TWO_PI
+                  while (d < -PIF) d += TWO_PI
+                  return d
+              }
+
+              private fun turnToward(cur: Float, want: Float, maxStep: Float): Float {
+                  val d = angDiff(cur, want)
+                  return if (abs(d) <= maxStep) want else cur + (if (d > 0f) maxStep else -maxStep)
+              }
+
+              private fun findPath(sx0: Int, sy0: Int, gx: Int, gy: Int): IntArray {
+                  val n = mw * mh
+                  val start = sy0 * mw + sx0
+                  val goal = gy * mw + gx
+                  if (start < 0 || start >= n || goal < 0 || goal >= n) return IntArray(0)
+                  val prev = IntArray(n) { -1 }
+                  val q = IntArray(n)
+                  var qh = 0
+                  var qt = 0
+                  prev[start] = start
+                  q[qt] = start
+                  qt++
+                  while (qh < qt) {
+                      val cur = q[qh]
+                      qh++
+                      if (cur == goal) break
+                      val cx = cur % mw
+                      val cy = cur / mw
+                      for (d in 0 until 4) {
+                          val nx = cx + DX[d]
+                          val ny = cy + DY[d]
+                          if (nx < 0 || ny < 0 || nx >= mw || ny >= mh) continue
+                          val ni = ny * mw + nx
+                          if (prev[ni] != -1 || grid[ni] != 0) continue
+                          prev[ni] = cur
+                          q[qt] = ni
+                          qt++
+                      }
+                  }
+                  if (prev[goal] == -1) return IntArray(0)
+                  val list = ArrayList<Int>()
+                  var c = goal
+                  while (c != start) {
+                      list.add(c)
+                      c = prev[c]
+                  }
+                  list.reverse()
+                  return list.toIntArray()
+              }
+
+              // ---------------- логика ----------------
+
+              private fun addFeed(s: String) {
+                  feed.add(s)
+                  feedT.add(5f)
+                  if (feed.size > 4) {
+                      feed.removeAt(0)
+                      feedT.removeAt(0)
+                  }
+              }
+
+              private fun isAlive(id: Int): Boolean = if (id == -1) pAlive else bots[id].alive
+              private fun tgtX(id: Int): Float = if (id == -1) px else bots[id].x
+              private fun tgtY(id: Int): Float = if (id == -1) py else bots[id].y
+
+              private fun startReload() {
+                  if (reloadT <= 0f && ammo < WEAPONS[wIdx].mag) {
+                      reloadT = WEAPONS[wIdx].reload
+                      scoped = false
+                  }
+              }
+
+              private fun damageBot(idx: Int, dmg: Int, killer: Int, wname: String) {
+                  val b = bots[idx]
+                  if (!b.alive) return
+                  b.hp -= dmg
+                  if (b.target == -2 && killer == -1) {
+                      b.target = -1
+                      b.react = 0.2f
+                  }
+                  if (b.hp <= 0) {
+                      b.alive = false
+                      b.respawn = 4f
+                      b.deaths++
+                      val kteam: Int
+                      val kname: String
+                      if (killer == -1) {
+                          kteam = playerTeam
+                          kname = "Ты"
+                          pKills++
+                      } else {
+                          kteam = bots[killer].team
+                          kname = bots[killer].name
+                          bots[killer].kills++
+                      }
+                      teamScore[kteam]++
+                      addFeed("$kname  [$wname]  ${b.name}")
+                  }
+              }
+
+              private fun damagePlayer(dmg: Int, killer: Int, wname: String) {
+                  if (!pAlive) return
+                  pHp -= dmg
+                  hurt = 0.5f
+                  if (pHp <= 0) {
+                      pAlive = false
+                      pRespawn = 3.5f
+                      pDeaths++
+                      scoped = false
+                      val k = bots[killer]
+                      k.kills++
+                      teamScore[k.team]++
+                      addFeed("${k.name}  [$wname]  Ты")
+                  }
+              }
+
+              private fun playerShoot(moving: Boolean) {
+                  val w = WEAPONS[wIdx]
+                  ammo -= 1
+                  fireCd = w.delay
+                  flash = 0.06f
+                  kick = min(1f, kick + 0.35f)
+                  var sp = w.spread * (1f + heat) * (if (moving) 1.8f else 1f)
+                  if (wIdx == 2) {
+                      sp = if (scoped) (if (moving) 0.05f else 0.002f) else 0.14f
+                  }
+                  heat = min(2.5f, heat + 0.35f)
+                  val ang = pa + (rnd.nextFloat() * 2f - 1f) * sp
+                  val rdx = cos(ang)
+                  val rdy = sin(ang)
+                  val wallD = cast(px, py, rdx, rdy)
+                  var best = -1
+                  var bestAlong = wallD
+                  var bestPerp = 1f
+                  for (j in bots.indices) {
+                      val b = bots[j]
+                      if (!b.alive || b.team == playerTeam) continue
+                      val dx = b.x - px
+                      val dy = b.y - py
+                      val along = dx * rdx + dy * rdy
+                      if (along < 0.1f || along > bestAlong) continue
+                      val perp = abs(-dx * rdy + dy * rdx)
+                      if (perp < 0.2f) {
+                          best = j
+                          bestAlong = along
+                          bestPerp = perp
+                      }
+                  }
+                  if (best >= 0) {
+                      val head = bestPerp < 0.07f
+                      hitMark = 0.25f
+                      hitHead = head
+                      val dmg = (w.dmg * (if (head) 2.5f else 1f)).toInt()
+                      damageBot(best, dmg, -1, w.name)
+                  }
+                  if (ammo <= 0) startReload()
+              }
+
+              private fun update(dt: Float) {
+                  flash = max(0f, flash - dt)
+                  hurt = max(0f, hurt - dt)
+                  hitMark = max(0f, hitMark - dt)
+                  kick = max(0f, kick - dt * 6f)
+                  heat = max(0f, heat - dt * 2.5f)
+                  for (i in feedT.indices.reversed()) {
+                      feedT[i] = feedT[i] - dt
+                      if (feedT[i] <= 0f) {
+                          feedT.removeAt(i)
+                          feed.removeAt(i)
+                      }
+                  }
+                  if (pAlive) {
+                      updatePlayer(dt)
+                  } else {
+                      pRespawn -= dt
+                      if (pRespawn <= 0f) spawnPlayer()
+                  }
+                  for (i in bots.indices) updateBot(bots[i], dt)
+                  if (teamScore[0] >= WIN_SCORE || teamScore[1] >= WIN_SCORE) {
+                      state = S_END
+                      clearInput()
+                  }
+                  val targetPlane = if (scoped && wIdx == 2) 0.18f else 0.66f
+                  planeCur += (targetPlane - planeCur) * min(1f, 12f * dt)
+              }
+
+              private fun updatePlayer(dt: Float) {
+                  val w = WEAPONS[wIdx]
+                  val mag = min(1f, hypot(joyX, joyY))
+                  val moving = mag > 0.15f
+                  val speed = 3.0f * (if (scoped) 0.45f else 1f)
+                  val fwd = -joyY
+                  val str = joyX
+                  val dx = (cos(pa) * fwd - sin(pa) * str) * speed * dt
+                  val dy = (sin(pa) * fwd + cos(pa) * str) * speed * dt
+                  slide(px, py, dx, dy, 0.22f)
+                  px = mvx
+                  py = mvy
+
+                  if (jumpReq) {
+                      if (jumpZ <= 0f && jumpV == 0f) jumpV = 2.3f
+                      jumpReq = false
+                  }
+                  if (jumpZ > 0f || jumpV != 0f) {
+                      jumpV -= 9f * dt
+                      jumpZ += jumpV * dt
+                      if (jumpZ <= 0f) {
+                          jumpZ = 0f
+                          jumpV = 0f
+                      }
+                  }
+                  if (moving && jumpZ <= 0f) {
+                      bobT += dt * 9f * mag
+                      bob = 0.012f * sin(bobT)
+                  } else {
+                      bob = 0f
+                  }
+
+                  if (reloadT > 0f) {
+                      reloadT -= dt
+                      if (reloadT <= 0f) {
+                          reloadT = 0f
+                          ammo = w.mag
+                      }
+                  }
+                  fireCd -= dt
+                  if (ammo <= 0 && reloadT <= 0f) startReload()
+                  if (fireHeld && reloadT <= 0f && fireCd <= 0f && ammo > 0) {
+                      if (w.auto || fireEdge) {
+                          playerShoot(moving)
+                          fireEdge = false
+                      }
+                  }
+              }
+
+              private fun visDist(b: Bot, x: Float, y: Float): Float {
+                  val dx = x - b.x
+                  val dy = y - b.y
+                  val d = hypot(dx, dy)
+                  if (d > 18f) return -1f
+                  if (d < 0.05f) return 0.05f
+                  val ux = dx / d
+                  val uy = dy / d
+                  val facing = ux * cos(b.angle) + uy * sin(b.angle)
+                  if (facing < 0.35f && d > 3f) return -1f
+                  val wd = cast(b.x, b.y, ux, uy)
+                  return if (wd >= d - 0.2f) d else -1f
+              }
+
+              private fun pickTarget(b: Bot): Int {
+                  var best = -2
+                  var bestD = 1e9f
+                  if (pAlive && b.team != playerTeam) {
+                      val d = visDist(b, px, py)
+                      if (d >= 0f && d < bestD) {
+                          bestD = d
+                          best = -1
+                      }
+                  }
+                  for (j in bots.indices) {
+                      val o = bots[j]
+                      if (!o.alive || o.team == b.team) continue
+                      val d = visDist(b, o.x, o.y)
+                      if (d >= 0f && d < bestD) {
+                          bestD = d
+                          best = j
+                      }
+                  }
+                  return best
+              }
+
+              private fun chooseGoal(b: Bot) {
+                  val cell: Int
+                  if (rnd.nextFloat() < 0.5f) {
+                      val list = if (b.team == 0) spawnT else spawnC
+                      val p = list[rnd.nextInt(list.size)]
+                      cell = p[1].toInt() * mw + p[0].toInt()
+                  } else {
+                      cell = openCells[rnd.nextInt(openCells.size)]
+                  }
+                  b.path = findPath(b.x.toInt(), b.y.toInt(), cell % mw, cell / mw)
+                  b.pathIdx = 0
+              }
+
+              private fun botShoot(b: Bot, d: Float) {
+                  val w = WEAPONS[b.weapon]
+                  b.ammo -= 1
+                  b.fireCd = if (b.weapon == 2) 1.6f else w.delay * 1.7f
+                  if (b.ammo <= 0) b.reload = w.reload
+                  val acc = ((0.8f - d * 0.04f) * skill).coerceIn(0.08f, 0.85f)
+                  if (rnd.nextFloat() >= acc) return
+                  val head = rnd.nextFloat() < 0.1f
+                  var dmg = if (b.weapon == 2) 85 else (w.dmg * 0.65f).toInt()
+                  if (head) dmg *= 2
+                  val me = bots.indexOf(b)
+                  if (b.target == -1) damagePlayer(dmg, me, w.name) else damageBot(b.target, dmg, me, w.name)
+              }
+
+              private fun updateBot(b: Bot, dt: Float) {
+                  if (!b.alive) {
+                      b.respawn -= dt
+                      if (b.respawn <= 0f) spawnBot(b)
+                      return
+                  }
+                  val w = WEAPONS[b.weapon]
+                  b.fireCd -= dt
+                  if (b.reload > 0f) {
+                      b.reload -= dt
+                      if (b.reload <= 0f) {
+                          b.reload = 0f
+                          b.ammo = w.mag
+                      }
+                  }
+                  if (b.target != -2 && !isAlive(b.target)) b.target = -2
+
+                  b.scan -= dt
+                  if (b.scan <= 0f) {
+                      b.scan = 0.2f + rnd.nextFloat() * 0.1f
+                      val old = b.target
+                      val nt = pickTarget(b)
+                      if (nt != -2 && old == -2) b.react = (0.45f - 0.2f * skill) + rnd.nextFloat() * 0.25f
+                      if (nt == -2 && old != -2) {
+                          b.path = findPath(b.x.toInt(), b.y.toInt(), b.lsx.toInt(), b.lsy.toInt())
+                          b.pathIdx = 0
+                      }
+                      b.target = nt
+                  }
+
+                  var mdx = 0f
+                  var mdy = 0f
+                  val speed = 2.4f
+                  if (b.target != -2) {
+                      val tx = tgtX(b.target)
+                      val ty = tgtY(b.target)
+                      b.lsx = tx
+                      b.lsy = ty
+                      val want = atan2(ty - b.y, tx - b.x)
+                      b.angle = turnToward(b.angle, want, (5f + 3f * skill) * dt)
+                      b.strafeT -= dt
+                      if (b.strafeT <= 0f) {
+                          b.strafeT = 0.4f + rnd.nextFloat() * 0.8f
+                          b.strafeDir = if (rnd.nextBoolean()) 1f else -1f
+                          b.advance = rnd.nextFloat() < 0.35f
+                      }
+                      val sp = if (b.weapon == 2) 0.3f else 1f
+                      val rx = -sin(b.angle)
+                      val ry = cos(b.angle)
+                      mdx = rx * b.strafeDir * 0.7f * sp + (if (b.advance) cos(b.angle) * 0.5f else 0f)
+                      mdy = ry * b.strafeDir * 0.7f * sp + (if (b.advance) sin(b.angle) * 0.5f else 0f)
+                      b.react -= dt
+                      if (b.react <= 0f && b.fireCd <= 0f && b.reload <= 0f) {
+                          if (abs(angDiff(b.angle, want)) < 0.12f) botShoot(b, hypot(tx - b.x, ty - b.y))
+                      }
+                  } else {
+                      if (b.pathIdx >= b.path.size) chooseGoal(b)
+                      if (b.pathIdx < b.path.size) {
+                          val cell = b.path[b.pathIdx]
+                          val cx = (cell % mw) + 0.5f
+                          val cy = (cell / mw) + 0.5f
+                          val dx = cx - b.x
+                          val dy = cy - b.y
+                          val d = hypot(dx, dy)
+                          if (d < 0.2f) {
+                              b.pathIdx++
+                          } else {
+                              mdx = dx / d
+                              mdy = dy / d
+                              b.angle = turnToward(b.angle, atan2(dy, dx), 6f * dt)
+                          }
+                      }
+                  }
+                  slide(b.x, b.y, mdx * speed * dt, mdy * speed * dt, 0.22f)
+                  b.x = mvx
+                  b.y = mvy
+
+                  b.stuckT += dt
+                  if (b.stuckT > 0.8f) {
+                      if (hypot(b.x - b.lx, b.y - b.ly) < 0.15f && b.target == -2) {
+                          b.path = IntArray(0)
+                          b.pathIdx = 0
+                      }
+                      b.lx = b.x
+                      b.ly = b.y
+                      b.stuckT = 0f
+                  }
+              }
+
+              // ---------------- отрисовка ----------------
+
+              override fun onDraw(canvas: Canvas) {
+                  val now = System.nanoTime()
+                  var dt = if (last == 0L) 0.016f else (now - last) / 1_000_000_000f
+                  last = now
+                  if (dt > 0.05f) dt = 0.05f
+                  if (W > 0f) {
+                      if (state == S_PLAY) update(dt)
+                      if (state == S_MENU) {
+                          renderMenu(canvas)
+                      } else {
+                          renderWorld(canvas)
+                          renderHud(canvas)
+                          if (state == S_WEAPON) renderWeaponMenu(canvas)
+                          if (state == S_END) renderEnd(canvas)
+                      }
+                  }
+                  postInvalidateOnAnimation()
+              }
+
+              private fun shade(rgb: Int, f: Float): Int {
+                  val r = (((rgb shr 16) and 255) * f).toInt().coerceIn(0, 255)
+                  val g = (((rgb shr 8) and 255) * f).toInt().coerceIn(0, 255)
+                  val b = ((rgb and 255) * f).toInt().coerceIn(0, 255)
+                  return Color.rgb(r, g, b)
+              }
+
+              private fun txt(
+                  c: Canvas, s: String, x: Float, y: Float, size: Float, color: Int,
+                  align: Paint.Align = Paint.Align.LEFT, bold: Boolean = false
+              ) {
+                  tp.style = Paint.Style.FILL
+                  tp.textSize = size
+                  tp.color = color
+                  tp.textAlign = align
+                  tp.isFakeBoldText = bold
+                  c.drawText(s, x, y, tp)
+              }
+
+              private fun btn(c: Canvas, r: RectF, label: String, sel: Boolean) {
+                  tp.style = Paint.Style.FILL
+                  tp.color = if (sel) Color.rgb(230, 140, 30) else Color.argb(220, 50, 56, 80)
+                  c.drawRoundRect(r, 18f, 18f, tp)
+                  txt(c, label, r.centerX(), r.centerY() + H * 0.02f, H * 0.052f, Color.WHITE, Paint.Align.CENTER, true)
+              }
+
+              private fun cbtn(c: Canvas, cc: FloatArray, label: String, active: Boolean) {
+                  tp.style = Paint.Style.FILL
+                  tp.color = if (active) Color.argb(150, 255, 255, 255) else Color.argb(80, 255, 255, 255)
+                  c.drawCircle(cc[0], cc[1], cc[2], tp)
+                  tp.style = Paint.Style.STROKE
+                  tp.strokeWidth = 4f
+                  tp.color = Color.argb(200, 255, 255, 255)
+                  c.drawCircle(cc[0], cc[1], cc[2], tp)
+                  txt(c, label, cc[0], cc[1] + cc[2] * 0.15f, cc[2] * 0.38f, Color.WHITE, Paint.Align.CENTER, true)
+              }
+
+              private fun renderMenu(c: Canvas) {
+                  c.drawColor(Color.rgb(14, 18, 34))
+                  txt(c, "МИНИ-КС", W / 2f, H * 0.16f, H * 0.11f, Color.rgb(255, 170, 40), Paint.Align.CENTER, true)
+                  txt(c, "всё оружие бесплатно", W / 2f, H * 0.22f, H * 0.04f, Color.LTGRAY, Paint.Align.CENTER)
+                  txt(c, "Карта", W * 0.06f, mapBtns[0].centerY() + H * 0.02f, H * 0.055f, Color.WHITE)
+                  txt(c, "Команда", W * 0.06f, teamBtns[0].centerY() + H * 0.02f, H * 0.055f, Color.WHITE)
+                  txt(c, "Боты", W * 0.06f, diffBtns[0].centerY() + H * 0.02f, H * 0.055f, Color.WHITE)
+                  for (i in 0 until 3) btn(c, mapBtns[i], Maps.names[i], i == mapIdx)
+                  btn(c, teamBtns[0], "Спецназ (CT)", teamIdx == 0)
+                  btn(c, teamBtns[1], "Террористы (T)", teamIdx == 1)
+                  btn(c, diffBtns[0], "Лёгкие", diffIdx == 0)
+                  btn(c, diffBtns[1], "Средние", diffIdx == 1)
+                  btn(c, diffBtns[2], "Сложные", diffIdx == 2)
+                  tp.style = Paint.Style.FILL
+                  tp.color = Color.rgb(40, 170, 80)
+                  c.drawRoundRect(startBtn, 24f, 24f, tp)
+                  txt(c, "НАЧАТЬ БОЙ", startBtn.centerX(), startBtn.centerY() + H * 0.025f, H * 0.065f, Color.WHITE, Paint.Align.CENTER, true)
+              }
+
+              private fun renderWorld(c: Canvas) {
+                  val pal = Maps.palette[mapIdx]
+                  val camZ = 0.5f + jumpZ + bob
+                  val plane = planeCur
+                  val proj = (W / 2f) / plane
+                  val horizon = H / 2f
+                  val dirX = cos(pa)
+                  val dirY = sin(pa)
+                  val rightX = -dirY
+                  val rightY = dirX
+                  val plX = rightX * plane
+                  val plY = rightY * plane
+
+                  wp.style = Paint.Style.FILL
+                  // небо
+                  for (k in 0 until 6) {
+                      wp.color = shade(pal[4], 0.7f + 0.3f * (k + 1) / 6f)
+                      c.drawRect(0f, horizon * k / 6f, W, horizon * (k + 1) / 6f + 1f, wp)
+                  }
+                  // пол
+                  for (k in 0 until 10) {
+                      wp.color = shade(pal[3], 0.55f + 0.5f * (k + 1) / 10f)
+                      c.drawRect(0f, horizon + horizon * k / 10f, W, horizon + horizon * (k + 1) / 10f + 1f, wp)
+                  }
+
+                  val n = NUM_COLS
+                  val cw = W / n
+                  for (i in 0 until n) {
+                      val cx = 2f * (i + 0.5f) / n - 1f
+                      val rdx = dirX + plX * cx
+                      val rdy = dirY + plY * cx
+                      var d = cast(px, py, rdx, rdy)
+                      if (d < 0.05f) d = 0.05f
+                      zbuf[i] = d
+                      val top = horizon + (camZ - 1f) * proj / d
+                      val bot = horizon + camZ * proj / d
+                      val base = pal[if (hCell == 2) 1 else if (hCell == 3) 2 else 0]
+                      var f = if (hSide == 1) 0.78f else 1f
+                      f *= (1.15f - d / 24f).coerceIn(0.35f, 1f)
+                      val fr = hFrac * 4f
+                      if (fr - floor(fr) < 0.05f) f *= 0.85f
+                      val x0 = i * cw
+                      wp.color = shade(base, f)
+                      c.drawRect(x0, top, x0 + cw + 1f, bot, wp)
+                      val h2 = (bot - top) * 0.12f
+                      wp.color = shade(base, f * 0.6f)
+                      c.drawRect(x0, bot - h2, x0 + cw + 1f, bot, wp)
+                  }
+
+                  // боты, от дальних к ближним
+                  val cnt = bots.size
+                  val order = IntArray(cnt)
+                  val depth = FloatArray(cnt)
+                  var m = 0
+                  for (j in 0 until cnt) {
+                      val b = bots[j]
+                      if (!b.alive) continue
+                      val ty = (b.x - px) * dirX + (b.y - py) * dirY
+                      if (ty < 0.25f) continue
+                      var p = m
+                      while (p > 0 && depth[p - 1] < ty) {
+                          depth[p] = depth[p - 1]
+                          order[p] = order[p - 1]
+                          p--
+                      }
+                      depth[p] = ty
+                      order[p] = j
+                      m++
+                  }
+                  for (k in 0 until m) {
+                      val b = bots[order[k]]
+                      val ty = depth[k]
+                      val tx = (b.x - px) * rightX + (b.y - py) * rightY
+                      val sxc = W / 2f + proj * tx / ty
+                      val wpx = proj * 0.40f / ty
+                      val top = horizon + (camZ - 0.62f) * proj / ty
+                      val bot = horizon + camZ * proj / ty
+                      val hh = bot - top
+                      val xl = sxc - wpx / 2f
+                      val c0 = max(0, (xl / cw).toInt())
+                      val c1 = min(n - 1, ((xl + wpx) / cw).toInt())
+                      val fog = (1.15f - ty / 24f).coerceIn(0.4f, 1f)
+                      val shirt = if (b.team == 0) 0x3C64D2 else 0xD2822A
+                      for (col in c0..c1) {
+                          if (zbuf[col] < ty) continue
+                          val u = ((col + 0.5f) * cw - xl) / wpx
+                          if (u < 0.05f || u > 0.95f) continue
+                          val x0 = col * cw
+                          if (u > 0.34f && u < 0.66f) {
+                              wp.color = shade(SKIN, fog)
+                              c.drawRect(x0, top, x0 + cw + 1f, top + hh * 0.19f, wp)
+                          }
+                          if (u > 0.18f && u < 0.82f) {
+                              wp.color = shade(shirt, fog)
+                              c.drawRect(x0, top + hh * 0.19f, x0 + cw + 1f, top + hh * 0.52f, wp)
+                          }
+                          if (u > 0.24f && u < 0.76f && abs(u - 0.5f) > 0.05f) {
+                              wp.color = shade(PANTS, fog)
+                              c.drawRect(x0, top + hh * 0.52f, x0 + cw + 1f, bot, wp)
+                          }
+                          if (u > 0.55f && u < 0.95f) {
+                              wp.color = shade(0x1E1E1E, fog)
+                              c.drawRect(x0, top + hh * 0.34f, x0 + cw + 1f, top + hh * 0.40f, wp)
+                          }
+                      }
+                      if (b.team == playerTeam) {
+                          wp.color = Color.rgb(60, 230, 90)
+                          val ms = max(3f, hh * 0.05f)
+                          c.drawRect(sxc - ms, top - ms * 3.5f, sxc + ms, top - ms * 1.5f, wp)
+                      }
+                  }
+              }
+
+              private fun drawGun(c: Canvas) {
+                  val w = WEAPONS[wIdx]
+                  var dip = 0f
+                  if (reloadT > 0f) dip = 0.25f * H * min(1f, min(reloadT, w.reload - reloadT) * 4f).coerceAtLeast(0f)
+                  val k = kick * 0.04f * H
+                  val endX = W * 0.54f
+                  val endY = H * 0.62f + k * 2f + dip
+                  val bx = W * 0.68f
+                  val by = H * 1.04f + k + dip
+                  val col = when (wIdx) {
+                      0 -> 0x6B4A2A
+                      1 -> 0x3A3F46
+                      else -> 0x3F5240
+                  }
+                  tp.style = Paint.Style.STROKE
+                  tp.strokeCap = Paint.Cap.ROUND
+                  tp.strokeWidth = H * (if (wIdx == 2) 0.075f else 0.10f)
+                  tp.color = Color.rgb(20, 20, 20)
+                  c.drawLine(bx, by, endX, endY, tp)
+                  tp.strokeWidth = H * (if (wIdx == 2) 0.05f else 0.07f)
+                  tp.color = col
+                  c.drawLine(bx, by, endX, endY, tp)
+                  tp.style = Paint.Style.FILL
+                  if (flash > 0f) {
+                      tp.color = Color.rgb(255, 225, 90)
+                      c.drawCircle(endX, endY, H * 0.06f, tp)
+                  }
+              }
+
+              private fun drawCross(c: Canvas) {
+                  val cx = W / 2f
+                  val cy = H / 2f
+                  val g = H * 0.012f + H * 0.04f * (heat * 0.4f) + (if (hypot(joyX, joyY) > 0.15f) H * 0.012f else 0f)
+                  val l = H * 0.03f
+                  tp.style = Paint.Style.STROKE
+                  tp.strokeWidth = 4f
+                  tp.strokeCap = Paint.Cap.BUTT
+                  tp.color = Color.rgb(80, 255, 120)
+                  c.drawLine(cx - g - l, cy, cx - g, cy, tp)
+                  c.drawLine(cx + g, cy, cx + g + l, cy, tp)
+                  c.drawLine(cx, cy - g - l, cx, cy - g, tp)
+                  c.drawLine(cx, cy + g, cx, cy + g + l, tp)
+                  tp.style = Paint.Style.FILL
+                  c.drawCircle(cx, cy, 3f, tp)
+                  if (hitMark > 0f) {
+                      tp.style = Paint.Style.STROKE
+                      tp.strokeWidth = 5f
+                      tp.color = if (hitHead) Color.rgb(255, 60, 60) else Color.WHITE
+                      val a = H * 0.02f
+                      val b = H * 0.045f
+                      c.drawLine(cx - a, cy - a, cx - b, cy - b, tp)
+                      c.drawLine(cx + a, cy - a, cx + b, cy - b, tp)
+                      c.drawLine(cx - a, cy + a, cx - b, cy + b, tp)
+                      c.drawLine(cx + a, cy + a, cx + b, cy + b, tp)
+                      tp.style = Paint.Style.FILL
+                  }
+              }
+
+              private fun drawScope(c: Canvas) {
+                  path.reset()
+                  path.addCircle(W / 2f, H / 2f, H * 0.46f, Path.Direction.CW)
+                  path.fillType = Path.FillType.INVERSE_EVEN_ODD
+                  tp.style = Paint.Style.FILL
+                  tp.color = Color.BLACK
+                  c.drawPath(path, tp)
+                  tp.style = Paint.Style.STROKE
+                  tp.strokeWidth = 3f
+                  tp.color = Color.BLACK
+                  c.drawLine(W / 2f - H * 0.46f, H / 2f, W / 2f + H * 0.46f, H / 2f, tp)
+                  c.drawLine(W / 2f, H / 2f - H * 0.46f, W / 2f, H / 2f + H * 0.46f, tp)
+                  tp.style = Paint.Style.FILL
+                  tp.color = Color.RED
+                  c.drawCircle(W / 2f, H / 2f, 4f, tp)
+                  if (hitMark > 0f) {
+                      tp.style = Paint.Style.STROKE
+                      tp.strokeWidth = 5f
+                      tp.color = if (hitHead) Color.rgb(255, 60, 60) else Color.WHITE
+                      c.drawCircle(W / 2f, H / 2f, H * 0.04f, tp)
+                      tp.style = Paint.Style.FILL
+                  }
+              }
+
+              private fun renderHud(c: Canvas) {
+                  val w = WEAPONS[wIdx]
+                  val scopeOn = scoped && wIdx == 2 && planeCur < 0.3f
+                  if (scopeOn) drawScope(c) else if (pAlive) {
+                      drawGun(c)
+                      drawCross(c)
+                  }
+                  if (hurt > 0f) c.drawColor(Color.argb((hurt * 220f).toInt().coerceIn(0, 120), 220, 0, 0))
+
+                  // счёт и лента убийств
+                  txt(c, "CT ${teamScore[0]}  :  ${teamScore[1]} T", W * 0.04f, H * 0.09f, H * 0.065f, Color.WHITE, Paint.Align.LEFT, true)
+                  txt(c, "до ${WIN_SCORE}   убийств: $pKills   смертей: $pDeaths", W * 0.04f, H * 0.15f, H * 0.04f, Color.LTGRAY)
+                  for (i in feed.indices) {
+                      txt(c, feed[i], W * 0.04f, H * (0.22f + 0.055f * i), H * 0.042f, Color.WHITE)
+                  }
+
+                  // здоровье и патроны
+                  txt(c, "HP $pHp", W * 0.50f, H * 0.95f, H * 0.075f, if (pHp > 35) Color.WHITE else Color.rgb(255, 80, 80), Paint.Align.RIGHT, true)
+                  val ammoText = if (reloadT > 0f) "Перезарядка..." else "$ammo / ∞"
+                  txt(c, w.name, W * 0.52f, H * 0.89f, H * 0.045f, Color.rgb(255, 200, 80), Paint.Align.LEFT, true)
+                  txt(c, ammoText, W * 0.52f, H * 0.95f, H * 0.065f, Color.WHITE, Paint.Align.LEFT, true)
+
+                  // джойстик
+                  val bx = if (jActive) jbx else jdx
+                  val by = if (jActive) jby else jdy
+                  tp.style = Paint.Style.FILL
+                  tp.color = Color.argb(60, 255, 255, 255)
+                  c.drawCircle(bx, by, jr, tp)
+                  tp.style = Paint.Style.STROKE
+                  tp.strokeWidth = 4f
+                  tp.color = Color.argb(160, 255, 255, 255)
+                  c.drawCircle(bx, by, jr, tp)
+                  tp.style = Paint.Style.FILL
+                  tp.color = Color.argb(170, 255, 255, 255)
+                  c.drawCircle(bx + joyX * jr, by + joyY * jr, jr * 0.38f, tp)
+
+                  // кнопки
+                  cbtn(c, fireC, "ОГОНЬ", fireHeld)
+                  cbtn(c, jumpC, "ПРЫЖОК", jumpZ > 0f)
+                  cbtn(c, reloadC, "R", reloadT > 0f)
+                  if (wIdx == 2) cbtn(c, scopeC, "ПРИЦЕЛ", scoped)
+                  btn(c, weaponBtn, "ОРУЖИЕ", false)
+
+                  if (!pAlive && state != S_END) {
+                      c.drawColor(Color.argb(120, 0, 0, 0))
+                      val sec = (pRespawn + 0.99f).toInt()
+                      txt(c, "Ты убит. Возрождение через $sec", W / 2f, H * 0.5f, H * 0.07f, Color.WHITE, Paint.Align.CENTER, true)
+                  }
+              }
+
+              private fun renderWeaponMenu(c: Canvas) {
+                  c.drawColor(Color.argb(200, 0, 0, 0))
+                  txt(c, "Выбери оружие (бесплатно)", W / 2f, H * 0.13f, H * 0.07f, Color.WHITE, Paint.Align.CENTER, true)
+                  for (i in 0 until 3) {
+                      val r = wCards[i]
+                      val w = WEAPONS[i]
+                      tp.style = Paint.Style.FILL
+                      tp.color = if (i == wIdx) Color.rgb(230, 140, 30) else Color.argb(230, 50, 56, 80)
+                      c.drawRoundRect(r, 24f, 24f, tp)
+                      txt(c, w.name, r.centerX(), r.top + H * 0.12f, H * 0.075f, Color.WHITE, Paint.Align.CENTER, true)
+                      txt(c, "Урон ${w.dmg}", r.centerX(), r.top + H * 0.24f, H * 0.05f, Color.WHITE, Paint.Align.CENTER)
+                      txt(c, "Магазин ${w.mag}", r.centerX(), r.top + H * 0.31f, H * 0.05f, Color.WHITE, Paint.Align.CENTER)
+                      txt(c, w.desc, r.centerX(), r.top + H * 0.43f, H * 0.036f, Color.LTGRAY, Paint.Align.CENTER)
+                  }
+                  btn(c, wClose, "Назад", false)
+              }
+
+              private fun renderEnd(c: Canvas) {
+                  c.drawColor(Color.argb(190, 0, 0, 0))
+                  val won = teamScore[playerTeam] >= WIN_SCORE
+                  txt(
+                      c, if (won) "ПОБЕДА!" else "ПОРАЖЕНИЕ", W / 2f, H * 0.38f, H * 0.14f,
+                      if (won) Color.rgb(80, 255, 120) else Color.rgb(255, 90, 90), Paint.Align.CENTER, true
+                  )
+                  txt(c, "CT ${teamScore[0]} : ${teamScore[1]} T", W / 2f, H * 0.52f, H * 0.075f, Color.WHITE, Paint.Align.CENTER, true)
+                  txt(c, "Убийств: $pKills   Смертей: $pDeaths", W / 2f, H * 0.62f, H * 0.055f, Color.LTGRAY, Paint.Align.CENTER)
+                  txt(c, "Коснись экрана, чтобы вернуться в меню", W / 2f, H * 0.80f, H * 0.05f, Color.WHITE, Paint.Align.CENTER)
+              }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname "app/src/main/java/com/example/cslite/MainActivity.kt")"
+          cat > "app/src/main/java/com/example/cslite/MainActivity.kt" <<'EOF_FILE'
+          package com.example.cslite
+
+          import android.app.Activity
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.WindowManager
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+
+          class MainActivity : Activity() {
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      window.attributes.layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                  }
+                  WindowCompat.setDecorFitsSystemWindows(window, false)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  setContentView(GameView(this))
+              }
+
+              override fun onWindowFocusChanged(hasFocus: Boolean) {
+                  super.onWindowFocusChanged(hasFocus)
+                  if (hasFocus) {
+                      val c = WindowInsetsControllerCompat(window, window.decorView)
+                      c.hide(WindowInsetsCompat.Type.systemBars())
+                      c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                  }
+              }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname "app/src/main/java/com/example/cslite/Maps.kt")"
+          cat > "app/src/main/java/com/example/cslite/Maps.kt" <<'EOF_FILE'
+          package com.example.cslite
+
+          object Maps {
+              val names = arrayOf("Dust II", "Mirage", "Sandstone")
+
+              // палитра: стена, ящик, акцент, пол, небо
+              val palette = arrayOf(
+                  intArrayOf(0xD2B478, 0x8C6428, 0x5A6E8C, 0x8C7550, 0x96BEE6),
+                  intArrayOf(0xC8785A, 0x6E7482, 0xE6D2B4, 0x9B8570, 0x8CC3EB),
+                  intArrayOf(0xE6D8B8, 0x6E4B2D, 0xA0583C, 0xA89670, 0xA5CBE8)
+              )
+
+              // # стена, = ящик, | колонна, C/T точки появления
+              val rows = arrayOf(
+                  arrayOf(
+                      "####################################",
+                      "####################################",
+                      "#............#........##...........#",
+                      "#...==.......#.CCCCCC.##...==......#",
+                      "#...=.....=................=....=..#",
+                      "#........==....................==..#",
+                      "#......=.....#........##.==........#",
+                      "#............#........##...........#",
+                      "###...##########....##########...###",
+                      "###...##########....##########...###",
+                      "###...##########....##########...###",
+                      "###...##########....##########...###",
+                      "###.=.##########.||.##########==.###",
+                      "###...##########.||.##########...###",
+                      "###.................##########...###",
+                      "###..............................###",
+                      "###...##########.................###",
+                      "###=..##########....##########...###",
+                      "###...##########==..##########=.=###",
+                      "###...##########....##########...###",
+                      "###...##########....##########...###",
+                      "###..............................###",
+                      "###..............................###",
+                      "############............############",
+                      "############.=........=.############",
+                      "############..TTTTTTTT..############",
+                      "############............############",
+                      "####################################"
+                  ),
+                  arrayOf(
+                      "####################################",
+                      "##.........#########################",
+                      "##.................................#",
+                      "##.CCCCCC..........................#",
+                      "##.........######..########...==...#",
+                      "##.==......######..########...=....#",
+                      "##...............................=.#",
+                      "##..........................==.....#",
+                      "#########..######..######..........#",
+                      "#########..######..######..#########",
+                      "#########..##..........##..#########",
+                      "#########..##..........##..#########",
+                      "#########..##..|....|..##..#########",
+                      "#########........=.........#########",
+                      "#########.........=........#########",
+                      "#########..##..|....|..##..#########",
+                      "#########..##..........##..#########",
+                      "#########..##..........##..#########",
+                      "##.........######..######..#########",
+                      "##.........######..######..#########",
+                      "##..==.............................#",
+                      "##..=..............................#",
+                      "##.....=..#######..#######....==...#",
+                      "##.....==.#######..#######.........#",
+                      "##..........................TTTTTT.#",
+                      "##.................................#",
+                      "##........################.........#",
+                      "####################################"
+                  ),
+                  arrayOf(
+                      "####################################",
+                      "####################################",
+                      "##.........#............#.........##",
+                      "##......==.#.CCCCCCCCCC.#.....==..##",
+                      "##................................##",
+                      "##................................##",
+                      "##..==.....#............#..==.....##",
+                      "##.........#####....#####.........##",
+                      "##.........#####....#####.........##",
+                      "##.....###................###.....##",
+                      "##.....###.............==.###.....##",
+                      "##.....###...##......|..=.###.....##",
+                      "##..=..###...##...........###..=..##",
+                      "##...............==...............##",
+                      "##...............=................##",
+                      "##.....###...........##...###.....##",
+                      "##..=..###....|==....##...###..=..##",
+                      "##.....###.==.............###.....##",
+                      "##.....###................###.....##",
+                      "##.........#####....#####.........##",
+                      "##.........#####....#####.........##",
+                      "##..==.....#............#..==.....##",
+                      "##................................##",
+                      "##................................##",
+                      "##......==.#............#......==.##",
+                      "##.........#.TTTTTTTTTT.#.........##",
+                      "############............############",
+                      "####################################"
+                  )
+              )
+          }
+          EOF_FILE
+          mkdir -p "$(dirname "app/src/main/res/values/strings.xml")"
+          cat > "app/src/main/res/values/strings.xml" <<'EOF_FILE'
+          <resources>
+              <string name="app_name">Мини-КС</string>
+          </resources>
+          EOF_FILE
+          mkdir -p "$(dirname "build.gradle.kts")"
+          cat > "build.gradle.kts" <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          mkdir -p "$(dirname "gradle.properties")"
+          cat > "gradle.properties" <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_FILE
+          mkdir -p "$(dirname "settings.gradle.kts")"
+          cat > "settings.gradle.kts" <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "CSLite"
+          include(":app")
+          EOF_FILE
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cslite-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
